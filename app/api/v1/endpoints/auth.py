@@ -14,7 +14,11 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, HTTPException, Request, status
+
+import time
+from collections import defaultdict
+from threading import Lock
 
 from app.api.v1.deps import ROLES_GLOBALES
 from app.api.v1.errors import db_fail, fail
@@ -44,6 +48,26 @@ from app.schemas.schemas import (
 router = APIRouter(tags=["Autenticación"])
 
 ERROR_CREDENCIALES = "Usuario o contraseña incorrectos."
+
+# Rate limit simple en memoria para endpoints de autenticación.
+# Ventana deslizante: máximo `maximo` intentos por IP en `ventana` segundos.
+_intentos_auth: dict[str, list[float]] = defaultdict(list)
+_lock_auth = Lock()
+
+
+def _rate_limit_auth(clave: str, maximo: int = 5, ventana: int = 60) -> bool:
+    """Devuelve True si la petición puede pasar; False si se excede el límite."""
+    ahora = time.time()
+    with _lock_auth:
+        # Tope de memoria: si llegan muchísimas IPs, se reinicia la ventana.
+        if len(_intentos_auth) > 5_000:
+            _intentos_auth.clear()
+        tiempos = [t for t in _intentos_auth.get(clave, []) if ahora - t < ventana]
+        if len(tiempos) >= maximo:
+            return False
+        tiempos.append(ahora)
+        _intentos_auth[clave] = tiempos
+        return True
 
 
 def _login_con_password(
@@ -130,28 +154,46 @@ def _login_con_password(
 
 
 @router.post("/login", response_model=LoginResponse)
-def login(credenciales: LoginRequest) -> LoginResponse:
+def login(
+    credenciales: LoginRequest,
+    request: Request,
+) -> LoginResponse:
     """Inicia sesión del personal (rol: medico, farmaceutico, enfermero, superusuario)."""
+    if not _rate_limit_auth(f"auth:{request.client.host}"):
+        fail("Demasiados intentos. Intente nuevamente más tarde.", status.HTTP_429_TOO_MANY_REQUESTS)
     return _login_con_password(credenciales)
 
 
 @router.post("/institucional", response_model=LoginResponse)
-def login_institucional(credenciales: LoginRequest) -> LoginResponse:
+def login_institucional(
+    credenciales: LoginRequest,
+    request: Request,
+) -> LoginResponse:
     """Acceso al panel institucional: solo admin_sistemas y director."""
+    if not _rate_limit_auth(f"auth:{request.client.host}"):
+        fail("Demasiados intentos. Intente nuevamente más tarde.", status.HTTP_429_TOO_MANY_REQUESTS)
     return _login_con_password(credenciales, roles_permitidos=ROLES_GLOBALES)
 
 
 @router.post("/paciente", response_model=PacienteLoginResponse)
-def login_paciente(datos: PacienteLoginRequest) -> PacienteLoginResponse:
+def login_paciente(
+    datos: PacienteLoginRequest,
+    request: Request,
+) -> PacienteLoginResponse:
     """Acceso al portal del paciente: cédula + contraseña."""
+    if not _rate_limit_auth(f"auth:{request.client.host}"):
+        fail("Demasiados intentos. Intente nuevamente más tarde.", status.HTTP_429_TOO_MANY_REQUESTS)
     secreto = datos.password.strip()
     if not secreto:
         fail("Ingrese su contraseña.", 400)
 
     cedula = datos.cedula.strip()
-    fila = _buscar_paciente(cedula)
-    if not verificar_secreto(secreto, fila.get("pin_hash")):
-        fail("Contraseña incorrecta. Verifique su cédula y su contraseña.", 401)
+    try:
+        fila = _buscar_paciente(cedula)
+    except HTTPException:
+        fila = None
+    if not fila or not verificar_secreto(secreto, fila.get("pin_hash")):
+        fail("Cédula o contraseña incorrectas.", 401)
 
     token = crear_token(
         {
@@ -173,21 +215,42 @@ def login_paciente(datos: PacienteLoginRequest) -> PacienteLoginResponse:
 
 
 @router.post("/paciente/recuperar", response_model=RecuperarPasswordResponse)
-def recuperar_password(datos: RecuperarPasswordRequest) -> RecuperarPasswordResponse:
+def recuperar_password(
+    datos: RecuperarPasswordRequest,
+    request: Request,
+) -> RecuperarPasswordResponse:
     """Genera un código de 6 dígitos si la cédula y el correo coinciden.
 
     Sin SMTP configurado el código se envía igualmente por la respuesta solo
     en desarrollo (ENVIRONMENT != production); en producción va por correo.
     """
-    fila = _buscar_paciente(datos.cedula.strip())
-    email_registrado = (fila.get("email") or "").strip().lower()
-    if not email_registrado or email_registrado != datos.email.strip().lower():
-        fail("El correo no coincide con el registrado para esta cédula.")
+    if not _rate_limit_auth(f"auth:{request.client.host}"):
+        fail("Demasiados intentos. Intente nuevamente más tarde.", status.HTTP_429_TOO_MANY_REQUESTS)
+
+    minutos = settings.RECUPERACION_EXPIRACION_MINUTOS
+    mensaje_generico = (
+        "Si la cédula y el correo coinciden con una cuenta registrada, "
+        f"recibirá un código de 6 dígitos válido por {minutos} minutos."
+    )
+    try:
+        fila = _buscar_paciente(datos.cedula.strip())
+    except HTTPException:
+        fila = None
+    email_registrado = ((fila or {}).get("email") or "").strip().lower()
+    if not fila or not email_registrado or email_registrado != datos.email.strip().lower():
+        return RecuperarPasswordResponse(
+            mensaje=mensaje_generico,
+            expira_minutos=minutos,
+            codigo_desarrollo=None,
+        )
 
     codigo = generar_codigo()
-    minutos = settings.RECUPERACION_EXPIRACION_MINUTOS
     expira = datetime.now(timezone.utc) + timedelta(minutes=minutos)
     try:
+        # Solo un código válido por paciente: los anteriores quedan invalidados.
+        supabase.table("recuperacion_pacientes").update(
+            {"usado": True}
+        ).eq("paciente_id", fila["id"]).eq("usado", False).execute()
         supabase.table("recuperacion_pacientes").insert(
             {
                 "paciente_id": fila["id"],
@@ -205,28 +268,30 @@ def recuperar_password(datos: RecuperarPasswordRequest) -> RecuperarPasswordResp
         fila["email"],
     )
     return RecuperarPasswordResponse(
-        mensaje=(
-            "Hemos enviado un código de 6 dígitos a su correo. "
-            f"Válido por {minutos} minutos."
-            if enviado
-            else "Si el correo coincide con el registrado, recibirá un código "
-            f"de 6 dígitos válido por {minutos} minutos."
-        ),
+        mensaje=mensaje_generico,
         expira_minutos=minutos,
         codigo_desarrollo=None if (settings.es_produccion or enviado) else codigo,
     )
 
 
 @router.post("/paciente/reset", response_model=HistoriaClinicaResponse)
-def reset_password(datos: ResetPasswordRequest) -> HistoriaClinicaResponse:
+def reset_password(
+    datos: ResetPasswordRequest,
+    request: Request,
+) -> HistoriaClinicaResponse:
     """Valida el código recibido y restablece la contraseña del paciente."""
+    if not _rate_limit_auth(f"auth:{request.client.host}"):
+        fail("Demasiados intentos. Intente nuevamente más tarde.", status.HTTP_429_TOO_MANY_REQUESTS)
     secreto = datos.password.strip()
     if not secreto:
         fail("Indique la nueva contraseña.")
     if not (6 <= len(secreto) <= 64):
         fail("La contraseña debe tener entre 6 y 64 caracteres.")
 
-    fila = _buscar_paciente(datos.cedula.strip())
+    try:
+        fila = _buscar_paciente(datos.cedula.strip())
+    except HTTPException:
+        fail("Código inválido o expirado. Solicite uno nuevo.")
     ahora = datetime.now(timezone.utc)
     try:
         registros = (

@@ -7,10 +7,9 @@ cualquier lugar sin depender del sistema interno local.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List
 from unicodedata import normalize
-from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends
 
@@ -20,7 +19,8 @@ from app.core.database import supabase
 
 router = APIRouter(tags=["Panel Institucional"])
 
-TZ = ZoneInfo("America/Caracas")
+# Caracas es UTC-4 todo el año (Venezuela no aplica horario de verano).
+TZ = timezone(timedelta(hours=-4))
 TAM_LOTE = 1000
 MAX_FILAS = 100_000  # tope de seguridad para no paginar sin fin
 STOCK_BAJO = 10
@@ -65,12 +65,23 @@ def _contar_por(filas: Iterable[Dict[str, Any]], clave: str) -> Dict[Any, int]:
     return conteo
 
 
+def _contar(tabla: str) -> int:
+    """Cuenta filas de una tabla sin transferirlas a memoria."""
+    if supabase is None:
+        db_fail("contar en el panel")
+    try:
+        res = supabase.table(tabla).select("id", count="exact", head=True).execute()
+        return res.count or 0
+    except Exception:
+        db_fail(f"contar {tabla}")
+
+
 @router.get("/resumen")
 def resumen_panel(_: Dict[str, Any] = Depends(exigir_rol_global)) -> Dict[str, Any]:
     """Resumen completo (totales y por centro) para el panel institucional."""
     clinicas = _traer("clinicas", "id, nombre, codigo, parroquia, activo")
     personal = _traer("personal", "id, clinica_id, cargo, especialidad, estado")
-    historias = _traer("historias_clinicas", "id")
+    total_pacientes = _contar("historias_clinicas")
     citas = _traer("citas", "id, paciente_id, centro_id, estado, especialidad, fecha_cita")
     consultas = _traer("consultas", "id, paciente_id, cita_id, medico_id, especialidad")
     recetas = _traer("recetas", "id, clinica_id, estado")
@@ -213,7 +224,7 @@ def resumen_panel(_: Dict[str, Any] = Depends(exigir_rol_global)) -> Dict[str, A
                 if _sin_tildes(estado) in ("pendiente", "confirmada")
             ),
             "consultas": len(consultas),
-            "pacientes": len(historias),
+            "pacientes": total_pacientes,
             "personal": len(personal),
             "personal_activos": sum(
                 1 for p in personal if _sin_tildes(p.get("estado")) in ("activo", "", "true")

@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
@@ -11,6 +11,7 @@ SECRETO_JWT_POR_DEFECTO = "bna-salud-cambiar-en-produccion-por-un-secreto-largo"
 class Settings(BaseSettings):
     PROJECT_NAME: str = "Sistema de Salud Barcelona - API Backend"
     API_V1_STR: str = "/api/v1"
+    VERSION: str = "1.0.0"
 
     # "development" o "production". El Dockerfile fija production; en local el
     # .env lo deja en development (o no lo define y se asume development).
@@ -36,7 +37,7 @@ class Settings(BaseSettings):
     # Autenticación (JWT)
     JWT_SECRET: str = SECRETO_JWT_POR_DEFECTO
     JWT_ALGORITHM: str = "HS256"
-    JWT_EXPIRACION_MINUTOS: int = 480  # 8 horas
+    JWT_EXPIRACION_MINUTOS: int = Field(25, ge=5, le=60)  # 25 min; el tope duro es 1 hora
     # Vigencia del código de restablecimiento de contraseña (6 dígitos).
     RECUPERACION_EXPIRACION_MINUTOS: int = 15
 

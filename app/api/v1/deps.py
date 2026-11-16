@@ -73,6 +73,18 @@ def exigir_rol_global(
     return usuario
 
 
+def exigir_admin_sistemas(
+    usuario: Dict[str, Any] = Depends(exigir_staff),
+) -> Dict[str, Any]:
+    """Soporte técnico: logs, estado del sistema y nómina."""
+    if usuario.get("rol") != "admin_sistemas":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Esta sección es exclusiva del encargado de sistemas.",
+        )
+    return usuario
+
+
 def exigir_paciente(
     usuario: Dict[str, Any] = Depends(usuario_actual),
 ) -> Dict[str, Any]:
