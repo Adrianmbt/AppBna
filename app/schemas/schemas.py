@@ -208,6 +208,17 @@ class CitaDetalleResponse(BaseModel):
     especialidad: str
     medico_id: Optional[int] = Field(None, description="ID del médico asignado a la cita")
     medico_nombre: str = Field(default="", description="Nombre del médico asignado (unido desde personal)")
+    control_previo_medico: bool = Field(
+        default=False,
+        description="El paciente indicó que ya lleva control con un especialista de esa área en CITAB",
+    )
+    postpuesta_portal_web: bool = Field(
+        default=False,
+        description="El paciente pospuso la cita desde el portal; recepción debe asignar la próxima fecha disponible del médico",
+    )
+    motivo_postergacion: Optional[str] = Field(
+        default=None, description="Motivo que escribió el paciente al posponer"
+    )
     fecha_cita: Optional[date] = Field(
         None, description="Fecha confirmada; None mientras recepción no la asigne"
     )
@@ -222,9 +233,18 @@ class CitaDetalleResponse(BaseModel):
     created_at: datetime
 
 class CitaPosponer(BaseModel):
-    """Solicitud de postergación de cita iniciada por el paciente."""
-    nueva_fecha: date = Field(..., description="Nueva fecha solicitada (debe ser futura)")
-    nueva_hora: time = Field(..., description="Nuevo horario solicitado (HH:MM:SS)")
+    """Solicitud de postergación de cita iniciada por el paciente.
+
+    El paciente ya no elige fecha ni hora: la cita vuelve a recepción sin
+    programar y marcada como postpuesta en el portal web, para que se le
+    asigne la próxima fecha disponible de su médico.
+    """
+    nueva_fecha: Optional[date] = Field(
+        None, description="Ignorado: la fecha la asigna recepción con la próxima disponibilidad"
+    )
+    nueva_hora: Optional[time] = Field(
+        None, description="Ignorado: la hora la asigna recepción con la próxima disponibilidad"
+    )
     motivo: Optional[str] = Field(None, max_length=300, description="Motivo de la postergación")
 
 class CitaEstadoUpdate(BaseModel):
@@ -252,15 +272,68 @@ class CitaAsignar(BaseModel):
 class CitaSolicitudRequest(BaseModel):
     """Solicitud de cita hecha por el paciente desde el portal público.
 
-    El paciente solo elige centro y especialidad (y, opcionalmente, el
-    motivo). La recepción del centro asigna después el médico, la fecha y
-    la hora definitivos según su disponibilidad.
+    El paciente elige centro, especialidad y, en CITAB, si ya lleva control
+    con un médico tratante de esa área. La fecha y la hora las asigna
+    siempre la recepción del centro.
     """
     centro_id: int = Field(..., json_schema_extra={"example": 2})
     especialidad_id: int = Field(..., json_schema_extra={"example": 1})
     motivo: Optional[str] = Field(
         None, max_length=500, json_schema_extra={"example": "Dolor de cabeza recurrente"}
     )
+    control_previo_medico: bool = Field(
+        False,
+        description=(
+            "True si el paciente ya lleva control con un especialista de esta "
+            "área en CITAB y eligió a su médico tratante."
+        ),
+    )
+    medico_id: Optional[int] = Field(
+        None,
+        description=(
+            "ID del médico tratante en `personal`. Sólo se envía con "
+            "`control_previo_medico=true`; en otro caso debe ser null para que "
+            "recepción asigne al especialista."
+        ),
+    )
+    beneficiario_cedula: Optional[str] = Field(
+        None,
+        description=(
+            "Cédula de la carga familiar para la que se solicita la cita. Se "
+            "valida contra la nómina del titular autenticado; null o vacío "
+            "significa que la cita es para el propio trabajador."
+        ),
+    )
+
+class CargaFamiliarResponse(BaseModel):
+    """Carga familiar vigente de un trabajador de la nómina (CITAB)."""
+    cedula: str = Field(..., description="Cédula o identificador SC- del beneficiario")
+    nombre_completo: str
+    parentesco: str = Field(default="", description="Parentesco con el titular")
+
+class ElegibilidadCitabResponse(BaseModel):
+    """Resultado de la validación de nómina para CITAB."""
+    es_trabajador: bool = Field(..., description="La cédula está en la nómina activa")
+    ente: Optional[str] = Field(
+        None, description="Cargo o dependencia del trabajador en la nómina"
+    )
+    es_carga_familiar: bool = Field(
+        False,
+        description=(
+            "La cédula es una carga familiar activa de la nómina y puede "
+            "solicitar su propia cita en CITAB"
+        ),
+    )
+    titular_cedula: Optional[str] = Field(
+        None, description="Cédula del trabajador del que depende la carga familiar"
+    )
+
+class MedicoCitabResponse(BaseModel):
+    """Médico activo de una especialidad en un centro (selector de tratante)."""
+    id: int
+    nombre_completo: str
+    especialidad: str = ""
+    cargo: str = ""
 
 class TurnoColaResponse(BaseModel):
     cita_id: str

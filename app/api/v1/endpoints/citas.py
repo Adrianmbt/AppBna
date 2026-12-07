@@ -1,5 +1,6 @@
+import logging
 import secrets
-from datetime import date, time, datetime, timedelta
+from datetime import date, time, datetime, timedelta, timezone
 from typing import List, Optional, Union
 
 from fastapi import APIRouter, Depends, Query, status
@@ -7,6 +8,13 @@ from fastapi import APIRouter, Depends, Query, status
 from app.api.v1.deps import exigir_paciente_o_staff, exigir_staff, exigir_paciente
 from app.api.v1.errors import db_fail, fail, not_found
 from app.core.bitacora import registrar_accion
+from app.core.citab import (
+    MENSAJE_SOLO_NOMINA,
+    carga_familiar,
+    elegibilidad_para_citab,
+    es_citab,
+    validar_medico_citab,
+)
 from app.core.database import supabase
 from app.core.mail import enviar_bienvenida
 from app.schemas.schemas import (
@@ -22,6 +30,7 @@ from app.schemas.schemas import (
     EstadoCita,
     HistoriaClinicaBase,
 )
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Citas Médicas"])
 
 # Fase piloto: reservas en línea solo para el CITAB.
@@ -146,6 +155,114 @@ def _upsert_paciente(paciente: HistoriaClinicaBase) -> str:
             email,
         )
     return creado.data[0]["id"]
+
+
+def _upsert_paciente_de_carga(carga: dict) -> str:
+    """Historia clínica de una carga familiar, sin credenciales propias.
+
+    La cédula viene de la nómina, no del formulario: se acepta tal cual (los
+    menores sin cédula usan el identificador `SC-…` del sistema interno) y no
+    se envía correo de bienvenida, porque quien solicita y responde es el
+    titular de la carga.
+    """
+    cedula = (carga.get("cedula") or "").strip()
+    if not cedula:
+        fail("La carga familiar no tiene un identificador válido.")
+    try:
+        existe = (
+            supabase.table("historias_clinicas")
+            .select("id")
+            .eq("cedula", cedula)
+            .limit(1)
+            .execute()
+            .data
+        )
+    except Exception:
+        db_fail("verificar la carga familiar")
+    if existe:
+        return existe[0]["id"]
+
+    registro = {
+        "tipo_cedula": "V",
+        "cedula": cedula,
+        "nombre_completo": (carga.get("nombre_completo") or "").strip(),
+        "numero_historia": f"HIS-V{cedula}",
+    }
+    try:
+        creado = supabase.table("historias_clinicas").insert(registro).execute()
+    except Exception:
+        db_fail("registrar la carga familiar")
+    return creado.data[0]["id"]
+
+
+def _es_fecha_pasada(valor) -> bool:
+    """True si la fecha de la cita es anterior a hoy.
+
+    Una cita ya pasada no se pospone ni se cancela desde el portal: se resuelve
+    en recepción, donde queda registro de lo ocurrido.
+    """
+    if not valor:
+        return False
+    try:
+        return date.fromisoformat(str(valor)[:10]) < date.today()
+    except (TypeError, ValueError):
+        return False
+
+
+_HAY_POSTPUESTA: Optional[bool] = None
+
+
+def _columna_postpuesta() -> bool:
+    """True si la migración 0035 ya creó las columnas de postergación.
+
+    Se consulta una sola vez por proceso para que el portal siga operando
+    mientras la migración se aplica; el reinicio del backend la detecta.
+    """
+    global _HAY_POSTPUESTA
+    if _HAY_POSTPUESTA is None:
+        try:
+            supabase.table("citas").select("postpuesta_portal_web").limit(1).execute()
+            _HAY_POSTPUESTA = True
+        except Exception:
+            _HAY_POSTPUESTA = False
+    return _HAY_POSTPUESTA
+
+
+_HAY_CONTROL_PREVIO: Optional[bool] = None
+
+
+def _columna_control_previo() -> bool:
+    """True si la migración 0032 ya creó `citas.control_previo_medico`.
+
+    Se consulta una sola vez por proceso para que el portal siga registrando
+    solicitudes mientras la migración no se haya aplicado. Tras aplicarla hay
+    que reiniciar el backend para que se detecte la columna.
+    """
+    global _HAY_CONTROL_PREVIO
+    if _HAY_CONTROL_PREVIO is None:
+        try:
+            supabase.table("citas").select("control_previo_medico").limit(1).execute()
+            _HAY_CONTROL_PREVIO = True
+        except Exception:
+            _HAY_CONTROL_PREVIO = False
+    return _HAY_CONTROL_PREVIO
+
+
+def _insertar_cita(cita: dict):
+    """Inserta la solicitud tolerando que la migración 0032 no esté aplicada.
+
+    `control_previo_medico` sólo existe desde la migración 0032. Si el
+    proyecto de Supabase todavía no la tiene, el insert falla completo; se
+    reintenta sin esa bandera para que el paciente no reciba un 500 mientras
+    se termina de aplicar la migración.
+    """
+    try:
+        return supabase.table("citas").insert(cita).execute()
+    except Exception as error:
+        if "control_previo_medico" not in str(error):
+            raise
+        sin_bandera = {k: v for k, v in cita.items() if k != "control_previo_medico"}
+        return supabase.table("citas").insert(sin_bandera).execute()
 
 
 def _generar_codigo(centro_id: int) -> str:
@@ -305,6 +422,9 @@ def _a_cita_detalle(fila: dict) -> CitaDetalleResponse:
         motivo=fila.get("motivo"),
         estado=fila.get("estado", "pendiente"),
         origen=fila.get("origen", "cita_web"),
+        control_previo_medico=bool(fila.get("control_previo_medico", False)),
+        postpuesta_portal_web=bool(fila.get("postpuesta_portal_web", False)),
+        motivo_postergacion=fila.get("motivo_postergacion"),
         paciente_id=fila.get("paciente_id", ""),
         paciente_nombre=fila.get("paciente_nombre", ""),
         created_at=fila.get("created_at"),
@@ -375,20 +495,19 @@ def _datos_paciente(paciente_id: str) -> dict:
     return filas[0] if filas else {}
 
 
-@router.post(
-    "/solicitar",
-    response_model=CitaDetalleResponse,
-    status_code=status.HTTP_201_CREATED,
-)
-def solicitar_cita(
+def crear_solicitud_cita(
     payload: CitaSolicitudRequest,
-    usuario: dict = Depends(exigir_paciente),
+    usuario: dict,
 ) -> CitaDetalleResponse:
     """Solicitud de cita del paciente (centro + especialidad).
 
     No reserva un horario ni elige fecha: crea la cita en estado 'pendiente'
     para que la recepción del centro asigne médico, fecha y hora según la
     disponibilidad real y los turnos de ese centro.
+
+    En CITAB aplica las reglas de la clínica: sólo la nómina activa de la
+    Alcaldía puede solicitarla y, si el paciente ya tenía médico tratante en
+    esa especialidad, se respeta su elección (`control_previo_medico`).
     """
     paciente_id = usuario.get("paciente_id")
     if not paciente_id:
@@ -429,6 +548,45 @@ def solicitar_cita(
     if not esp:
         not_found("Especialidad")
 
+    centro_fila = centro[0]
+    citab = es_citab(centro_fila)
+    medico_id: Optional[int] = payload.medico_id if citab else None
+    if citab:
+        elegible = elegibilidad_para_citab(usuario.get("cedula") or "")
+        if not (elegible["es_trabajador"] or elegible["es_carga_familiar"]):
+            fail(MENSAJE_SOLO_NOMINA, status.HTTP_403_FORBIDDEN)
+        if payload.control_previo_medico:
+            if not medico_id:
+                fail(
+                    "Indique el médico con el que ya lleva control en esta especialidad."
+                )
+            validar_medico_citab(centro_fila["id"], esp[0]["nombre"], medico_id)
+        elif medico_id:
+            fail(
+                "Para elegir un médico tratante debe indicar que ya tenía "
+                "control previo en la especialidad."
+            )
+    elif payload.control_previo_medico or payload.medico_id:
+        fail("La selección de médico tratante sólo aplica a las citas de CITAB.")
+
+    # Cita a nombre de una carga familiar: el titular es siempre el de la
+    # sesión, y debe seguir apareciendo como titular vigente en la nómina.
+    if payload.beneficiario_cedula:
+        if not citab:
+            fail(
+                "La solicitud para una carga familiar sólo aplica a las citas de CITAB."
+            )
+        carga = carga_familiar(
+            usuario.get("cedula") or "", payload.beneficiario_cedula
+        )
+        if not carga:
+            fail(
+                "Esa cédula no aparece como carga familiar activa de su nómina. "
+                "Verifique el dato o consulte en Recursos Humanos.",
+                status.HTTP_403_FORBIDDEN,
+            )
+        paciente_id = _upsert_paciente_de_carga(carga)
+
     # Evita solicitudes duplicadas mientras la anterior siga sin atender.
     try:
         pendientes = (
@@ -465,11 +623,17 @@ def solicitar_cita(
         "origen": "cita_web",
         "estado": "pendiente",
         "codigo_confirmacion": _generar_codigo(payload.centro_id),
+        "medico_id": medico_id,
     }
+    # La bandera sólo aplica a CITAB (migración 0032); los demás centros no
+    # dependen de la columna nueva.
+    if citab and _columna_control_previo():
+        cita["control_previo_medico"] = bool(payload.control_previo_medico)
     try:
-        creado = supabase.table("citas").insert(cita).execute()
+        creado = _insertar_cita(cita)
         fila = creado.data[0]
     except Exception:
+        logger.exception("No se pudo registrar la solicitud de cita")
         db_fail("registrar la solicitud de cita")
 
     registrar_accion(
@@ -480,11 +644,34 @@ def solicitar_cita(
         detalle=(
             f"{centro[0]['nombre']} — {esp[0]['nombre']} — "
             "fecha y hora por asignar en recepción"
+            + (f" — médico tratante {medico_id}" if medico_id else " — sin médico asignado")
+            + (
+                f" — carga familiar {payload.beneficiario_cedula} "
+                f"de {usuario.get('cedula', '')}"
+                if payload.beneficiario_cedula
+                else ""
+            )
         ),
     )
 
     fila["paciente_nombre"] = _datos_paciente(paciente_id).get("nombre_completo", "")
     return _a_cita_detalle(fila)
+
+
+@router.post(
+    "/solicitar",
+    response_model=CitaDetalleResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def solicitar_cita(
+    payload: CitaSolicitudRequest,
+    usuario: dict = Depends(exigir_paciente),
+) -> CitaDetalleResponse:
+    """Solicitud de cita desde el portal del paciente.
+
+    Delega en `crear_solicitud_cita`, compartida con `/web/citas/solicitar`.
+    """
+    return crear_solicitud_cita(payload, usuario)
 
 
 @router.get("/mis-citas", response_model=List[CitaDetalleResponse])
@@ -791,10 +978,12 @@ async def posponer_cita(
     payload: CitaPosponer,
     usuario: dict = Depends(exigir_paciente),
 ) -> CitaDetalleResponse:
-    """Permite al paciente solicitar una postergación de su cita.
+    """Devuelve la cita a recepción para que la reprograme.
 
-    Solo puede posponer citas en estado 'pendiente' o 'confirmada'.
-    Valida que el nuevo horario esté libre antes de actualizar.
+    El paciente no elige la nueva fecha: al posponer, la cita queda sin fecha
+    ni hora, vuelve a 'pendiente' y lleva la marca `postpuesta_portal_web`,
+    para que recepción le asigne la próxima disponibilidad de su médico.
+    Una cita con fecha anterior a hoy no se puede posponer desde el portal.
     """
     # Verificar que la cita existe y pertenece al paciente autenticado
     try:
@@ -826,80 +1015,29 @@ async def posponer_cita(
             status.HTTP_409_CONFLICT,
         )
 
-    # Validar que la nueva fecha sea futura
-    if payload.nueva_fecha < date.today():
-        fail("La nueva fecha no puede estar en el pasado.")
-
-    # Verificar disponibilidad con el MISMO médico asignado a la cita
-    nueva_hora_min = payload.nueva_hora.strftime("%H:%M")
-    nueva_hora_str = payload.nueva_hora.strftime("%H:%M:%S")
-    medico_id = cita_actual.get("medico_id")
-    medico_nombre = _nombres_medicos([medico_id]).get(medico_id, "") if medico_id else ""
-
-    if medico_id:
-        dia_semana = payload.nueva_fecha.strftime("%A")
-        dias_es = {
-            "Monday": "Lunes", "Tuesday": "Martes", "Wednesday": "Miércoles",
-            "Thursday": "Jueves", "Friday": "Viernes", "Saturday": "Sábado", "Sunday": "Domingo",
-        }
-        dia_es = dias_es.get(dia_semana, "")
-        try:
-            turnos_medico = (
-                supabase.table("personal_turnos")
-                .select("turno_id, observaciones, turnos(hora_inicio, hora_fin)")
-                .eq("personal_id", medico_id)
-                .eq("clinica_id", cita_actual["centro_id"])
-                .execute()
-                .data
-                or []
-            )
-        except Exception:
-            db_fail("consultar el horario del médico")
-
-        turno_del_dia = next(
-            (t for t in turnos_medico if t.get("observaciones", "").lower() == dia_es.lower()),
-            None,
-        )
-        if not turno_del_dia:
-            fail(
-                f"{medico_nombre or 'El médico asignado'} no atiende los {dia_es}. "
-                f"Seleccione otra fecha en la que tenga turno.",
-                status.HTTP_409_CONFLICT,
-            )
-
-        turno_info = turno_del_dia.get("turnos") or {}
-        inicio_turno = turno_info.get("hora_inicio", "07:00")[:5]
-        fin_turno = turno_info.get("hora_fin", "19:00")[:5]
-        if not (inicio_turno <= nueva_hora_min < fin_turno):
-            fail(
-                f"{medico_nombre or 'El médico asignado'} solo atiende los {dia_es} de "
-                f"{inicio_turno} a {fin_turno}. Seleccione un horario dentro de su turno.",
-                status.HTTP_409_CONFLICT,
-            )
-
-    # El horario debe estar libre (mismo criterio que la reserva inicial)
-    slots_libres = _generar_slots(cita_actual["centro_id"], payload.nueva_fecha, cita_actual.get("especialidad_id"))
-    if nueva_hora_min not in slots_libres:
+    # Una cita cuya fecha ya pasó se resuelve en recepción, no en el portal.
+    if _es_fecha_pasada(cita_actual.get("fecha_cita")):
         fail(
-            "Ese horario ya fue reservado o no está disponible. Seleccione otro.",
+            "Las citas con fecha anterior a hoy no se pueden posponer. "
+            "Comuníquese con la recepción del centro.",
             status.HTTP_409_CONFLICT,
         )
 
-    # Aplicar la postergación
+    # La cita vuelve a la bandeja de recepción sin fecha ni hora: la próxima
+    # disponible del médico la asigna recepción, no el paciente.
+    actualizacion: dict = {
+        "fecha_cita": None,
+        "hora_inicio": None,
+        "estado": "pendiente",
+    }
+    if _columna_postpuesta():
+        actualizacion["postpuesta_portal_web"] = True
+        actualizacion["postpuesta_en"] = datetime.now(timezone.utc).isoformat()
+        if payload.motivo:
+            actualizacion["motivo_postergacion"] = payload.motivo
     try:
-        supabase.table("citas").update(
-            {
-                "fecha_cita": payload.nueva_fecha.isoformat(),
-                "hora_inicio": nueva_hora_str,
-                "estado": "pendiente",   # vuelve a pendiente tras reprogramar
-            }
-        ).eq("id", cita_id).execute()
-    except Exception as error:
-        if _es_cupo_duplicado(error):
-            fail(
-                "Ese horario acaba de ser reservado por otra persona. Seleccione otro.",
-                status.HTTP_409_CONFLICT,
-            )
+        supabase.table("citas").update(actualizacion).eq("id", cita_id).execute()
+    except Exception:
         db_fail("posponer la cita")
 
     # Registrar en bitácora
@@ -909,19 +1047,21 @@ async def posponer_cita(
         "citas",
         cita_id,
         detalle=(
-            f"Nueva fecha: {payload.nueva_fecha.isoformat()} "
-            f"{nueva_hora_str[:5]}"
+            "Postergada en el portal web; recepción debe asignar la próxima "
+            f"fecha disponible del médico. Motivo: {payload.motivo or 'No indicado'}"
         ),
     )
 
     relacion = cita_actual.get("historias_clinicas") or {}
 
-    # Devolver la cita actualizada
+    # Devolver la cita actualizada: sin fecha, marcada para recepción.
     cita_actual.pop("historias_clinicas", None)
     cita_actual["paciente_nombre"] = relacion.get("nombre_completo", "")
-    cita_actual["fecha_cita"] = payload.nueva_fecha.isoformat()
-    cita_actual["hora_inicio"] = nueva_hora_str
+    cita_actual["fecha_cita"] = None
+    cita_actual["hora_inicio"] = None
     cita_actual["estado"] = "pendiente"
+    cita_actual["postpuesta_portal_web"] = True
+    cita_actual["motivo_postergacion"] = payload.motivo
     _anotar_medico(cita_actual)
     return _a_cita_detalle(cita_actual)
 
@@ -965,6 +1105,14 @@ async def cancelar_cita(
         fail(
             f"Solo se pueden cancelar citas en estado pendiente, confirmada o "
             f"en espera. Estado actual: '{cita_actual.get('estado')}'.",
+            status.HTTP_409_CONFLICT,
+        )
+
+    # Una cita con fecha anterior a hoy no se elimina desde el portal.
+    if _es_fecha_pasada(cita_actual.get("fecha_cita")):
+        fail(
+            "Las citas con fecha anterior a hoy no se pueden cancelar desde "
+            "el portal. Comuníquese con la recepción del centro.",
             status.HTTP_409_CONFLICT,
         )
 

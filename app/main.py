@@ -16,6 +16,7 @@ from app.api.v1.endpoints.rag import router as rag_router
 from app.api.v1.endpoints.auth import router as auth_router
 from app.api.v1.endpoints.soporte import router as soporte_router
 from app.api.v1.endpoints.panel import router as panel_router
+from app.api.v1.endpoints.web_citas import router as web_citas_router
 from app.api.v1.endpoints.usuarios import router as usuarios_router
 from app.api.v1.endpoints.almacen import router as almacen_router, router_ordenes
 from app.api.v1.endpoints.catalogo import router as catalogo_router
@@ -86,6 +87,10 @@ app.include_router(rag_router, prefix="/api/v1/rag", tags=["RAG / Asistente"])
 app.include_router(auth_router, prefix="/api/v1/auth", tags=["Autenticación"])
 app.include_router(soporte_router, prefix="/api/v1/soporte", tags=["Soporte"])
 app.include_router(panel_router, prefix="/api/v1/panel", tags=["Panel Institucional"])
+# Flujo guiado del portal web de citas: se publica con el prefijo habitual y,
+# además, con el alias corto /api/web que usa el formulario en su documentación.
+app.include_router(web_citas_router, prefix="/api/v1/web")
+app.include_router(web_citas_router, prefix="/api/web", include_in_schema=False)
 app.include_router(usuarios_router, prefix="/api/v1/usuarios", tags=["Usuarios globales"])
 app.include_router(almacen_router, prefix="/api/v1/almacen", tags=["Almacén"])
 app.include_router(catalogo_router, prefix="/api/v1/catalogo", tags=["Catálogo de insumos"])
